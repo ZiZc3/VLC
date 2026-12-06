@@ -90,6 +90,67 @@ struct Job {
 std::vector<Job> work;           /* files still to look at (copies: no shared items) */
 std::vector<Job> net_work;       /* files on shares in playlists (kept over rescans) */
 std::atomic<bool> running{ false }, busy{ false };
+
+/* Files the thumbnailer crashed on. Before each file it writes the file's path
+ * to thumb-current.txt and removes it after; if the app dies in between, the
+ * next start finds the file there, adds it to thumb-skip.txt and never opens
+ * it for a thumbnail again (a bad file on a USB drive no longer brings the app
+ * down every time it starts). Filled before the worker starts, read-only after. */
+std::string thumb_current_path, thumb_skip_path;
+std::vector<std::string> thumb_skip;
+
+bool thumb_skipped(const std::string &path)
+{
+    return std::find(thumb_skip.begin(), thumb_skip.end(), path) != thumb_skip.end();
+}
+
+void load_thumb_skip()
+{
+    thumb_skip.clear();
+    if (FILE *f = fopen(thumb_skip_path.c_str(), "r")) {
+        char line[2048];
+        while (fgets(line, sizeof(line), f)) {
+            std::string p = line;
+            while (!p.empty() && (p.back() == '\n' || p.back() == '\r'))
+                p.pop_back();
+            if (!p.empty())
+                thumb_skip.push_back(p);
+        }
+        fclose(f);
+    }
+    /* The last run ended while a file was being looked at. */
+    std::string crashed;
+    if (FILE *f = fopen(thumb_current_path.c_str(), "r")) {
+        char line[2048];
+        if (fgets(line, sizeof(line), f))
+            crashed = line;
+        fclose(f);
+        while (!crashed.empty() && (crashed.back() == '\n' || crashed.back() == '\r'))
+            crashed.pop_back();
+    }
+    unlink(thumb_current_path.c_str());
+    if (crashed.empty() || thumb_skipped(crashed))
+        return;
+    fprintf(stderr, "library: the last run stopped on %s, no thumbnail for it from now on\n",
+            crashed.c_str());
+    thumb_skip.push_back(crashed);
+    if (FILE *f = fopen(thumb_skip_path.c_str(), "a")) {
+        fprintf(f, "%s\n", crashed.c_str());
+        fclose(f);
+    }
+}
+
+void mark_thumb_current(const std::string *path)
+{
+    if (!path) {
+        unlink(thumb_current_path.c_str());
+        return;
+    }
+    if (FILE *f = fopen(thumb_current_path.c_str(), "w")) {
+        fprintf(f, "%s\n", path->c_str());
+        fclose(f);
+    }
+}
 std::thread worker;
 
 VkSampler thumb_sampler;
@@ -159,6 +220,13 @@ void scan_dir(const std::string &dir, int depth)
         if (stat(dir.c_str(), &st) == 0)
             m.mtime = st.st_mtime;
         items.push_back(m);
+        return;
+    }
+    /* A game or app dump (ShadowMount folders on the same drive): thousands
+     * of game files and cutscenes, never media to list or open. */
+    if (depth > 0 && (has_file(dir + "/sce_sys/param.json") || has_file(dir + "/sce_sys/param.sfo") ||
+                      has_file(dir + "/eboot.bin"))) {
+        skipped["(game folder)"]++;
         return;
     }
     DIR *d = opendir(dir.c_str());
@@ -723,7 +791,13 @@ void worker_main()
             job = from.front();
             from.erase(from.begin());
         }
+        if (thumb_skipped(job.path))
+            continue;
+        /* In the log too: a crash report lists the lines still buffered. */
+        fprintf(stderr, "library: looking at %s\n", job.path.c_str());
+        mark_thumb_current(&job.path);
         look_at(job);
+        mark_thumb_current(nullptr);
     }
 }
 
@@ -1212,6 +1286,9 @@ void library_init()
     }
     load_resumes();
     load_favourites();
+    thumb_current_path = base + "/cache/thumb-current.txt";
+    thumb_skip_path = base + "/cache/thumb-skip.txt";
+    load_thumb_skip();
     running = true;
     worker = std::thread(worker_main);
     scan();
